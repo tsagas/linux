@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Linux 7.x Fork
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
@@ -21,138 +21,222 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 1. Idempotently wire drivers/misc/{Kconfig,Makefile}
-          if ! grep -q "XIAOMI_DRV8846_MOTOR" drivers/misc/Kconfig; then
-            awk '
-              /^endmenu/ && !done {
-                print "config XIAOMI_DRV8846_MOTOR"
-                print "\ttristate \"Xiaomi DRV8846 PWM pop-up camera stepper motor driver\""
-                print "\tdepends on GPIOLIB && PWM && OF"
-                print "\thelp"
-                print "\t  Support TI DRV8846 pop-up camera stepper motor on Xiaomi raphael."
-                print ""
-                done = 1
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+          from pathlib import Path
+
+          # 1. Idempotently wire Kconfig and Makefile files
+          def add_kconfig(kpath: str, symbol: str, block: str):
+              p = Path(kpath)
+              text = p.read_text()
+              if f"config {symbol}" in text:
+                  return
+              idx = text.rfind("\nendmenu")
+              if idx != -1:
+                  text = text[:idx] + "\n\n" + block.strip() + "\n" + text[idx:]
+              else:
+                  text = text.rstrip() + "\n\n" + block.strip() + "\n"
+              p.write_text(text)
+
+          def add_makefile(mpath: str, needle: str, line: str):
+              p = Path(mpath)
+              text = p.read_text()
+              if needle in text:
+                  return
+              p.write_text(text.rstrip() + "\n" + line + "\n")
+
+          add_kconfig(
+              "drivers/misc/Kconfig",
+              "XIAOMI_DRV8846_MOTOR",
+              """config XIAOMI_DRV8846_MOTOR
+          \ttristate "Xiaomi DRV8846 PWM pop-up camera stepper motor driver"
+          \tdepends on GPIOLIB && PWM && OF
+          \thelp
+          \t  Support TI DRV8846 pop-up camera stepper motor on Xiaomi raphael.""",
+          )
+          add_makefile(
+              "drivers/misc/Makefile",
+              "xiaomi-drv8846.o",
+              "obj-$(CONFIG_XIAOMI_DRV8846_MOTOR) += xiaomi-drv8846.o",
+          )
+
+          add_kconfig(
+              "drivers/iio/magnetometer/Kconfig",
+              "AK09970",
+              """config AK09970
+          \ttristate "AKM AK09970 3D Digital Hall Sensor"
+          \tdepends on I2C
+          \thelp
+          \t  Support AKM AK09970 3D Hall sensor on Xiaomi raphael.""",
+          )
+          add_makefile(
+              "drivers/iio/magnetometer/Makefile",
+              "ak09970.o",
+              "obj-$(CONFIG_AK09970) += ak09970.o",
+          )
+
+          # 2. Extract exact raphael TLMM GPIOs from cnb if placeholders remain
+          dtsi_path = Path("arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael-phase1.dtsi")
+          dtsi = dtsi_path.read_text()
+
+          if "__NFC_IRQ_GPIO__" in dtsi:
+              ref_dir = Path("/tmp/ref-4.14")
+              if not ref_dir.exists():
+                  subprocess.run(
+                      [
+                          "git", "clone", "--depth=1", "-b", "cnb",
+                          "https://github.com/Evolution-X-Devices/kernel_xiaomi_raphael.git",
+                          str(ref_dir),
+                      ],
+                      check=True,
+                  )
+
+              dts_root = ref_dir / "arch/arm64/boot/dts"
+              dts_files = []
+              for root, _, files in os.walk(dts_root):
+                  for fn in files:
+                      if fn.endswith((".dts", ".dtsi")):
+                          dts_files.append(Path(root) / fn)
+
+              def file_rank(p: Path) -> tuple:
+                  s = str(p).lower()
+                  if "raphael" in s:
+                      return (0, s)
+                  if "xiaomi" in s and ("sm8150" in s or "msmnile" in s):
+                      return (1, s)
+                  if "sm8150" in s or "msmnile" in s:
+                      return (2, s)
+                  return (3, s)
+
+              dts_files.sort(key=file_rank)
+
+              def find_blocks(node_re: str, max_rank: int = 2):
+                  pat = re.compile(node_re, re.IGNORECASE)
+                  blocks = []
+                  for p in dts_files:
+                      if file_rank(p)[0] > max_rank:
+                          continue
+                      try:
+                          lines = p.read_text(errors="ignore").splitlines()
+                      except Exception:
+                          continue
+                      for i, line in enumerate(lines):
+                          if pat.search(line):
+                              # Walk backward slightly to node open '{', forward to matching '}'
+                              start = i
+                              while start > max(0, i - 10) and "{" not in lines[start]:
+                                  start -= 1
+                              depth = 0
+                              end = start
+                              started = False
+                              while end < min(len(lines), start + 120):
+                                  depth += lines[end].count("{")
+                                  if lines[end].count("{"):
+                                      started = True
+                                  depth -= lines[end].count("}")
+                                  if started and depth <= 0:
+                                      break
+                                  end += 1
+                              block_txt = "\n".join(lines[start:end + 1])
+                              blocks.append((file_rank(p)[0], str(p.relative_to(ref_dir)), block_txt))
+                  blocks.sort(key=lambda x: x[0])
+                  return blocks
+
+              def get_tlmm(blocks, prop_re: str) -> str:
+                  # Prefer raphael-specific blocks (lowest rank) that define the property
+                  pat = re.compile(rf"^\s*(?:{prop_re})\s*=\s*<&tlmm\s+(0x[0-9a-fA-F]+|\d+)", re.MULTILINE | re.IGNORECASE)
+                  for _, _, txt in blocks:
+                      m = pat.search(txt)
+                      if m:
+                          return str(int(m.group(1), 0))
+                  return ""
+
+              nfc_blocks = find_blocks(r"qcom,nq-nci|nq-nci|pn553|sn100")
+              motor_blocks = find_blocks(r"ti,drv8846|drv8846|step[_-]?motor|popup[_-]?motor")
+              akm_blocks = find_blocks(r"akm,akm09970|akm09970|ak09970")
+
+              pins = {
+                  "NFC_IRQ": get_tlmm(nfc_blocks, r"qcom,nq-irq|nq-irq|irq-gpio"),
+                  "NFC_VEN": get_tlmm(nfc_blocks, r"qcom,nq-ven|nq-ven|enable-gpio|ven-gpio"),
+                  "NFC_FIRM": get_tlmm(nfc_blocks, r"qcom,nq-firm|nq-firm|firm-gpio|firmware-gpio"),
+                  "MOTOR_SLEEP": get_tlmm(motor_blocks, r"motor,gpio[-_](?:sleep|enable|en|nsleep)|(?:sleep|enable|nsleep)[-_]gpios?|gpio[-_](?:sleep|enable|en)"),
+                  "MOTOR_DIR": get_tlmm(motor_blocks, r"motor,gpio[-_]dir|dir[-_]gpios?|gpio[-_]dir"),
+                  "MOTOR_M0": get_tlmm(motor_blocks, r"motor,gpio[-_](?:mode0|m0)|(?:mode0|m0)[-_]gpios?|gpio[-_](?:mode0|m0)"),
+                  "MOTOR_M1": get_tlmm(motor_blocks, r"motor,gpio[-_](?:mode1|m1)|(?:mode1|m1)[-_]gpios?|gpio[-_](?:mode1|m1)"),
+                  "MOTOR_FAULT": get_tlmm(motor_blocks, r"motor,gpio[-_]fault|fault[-_]gpios?|gpio[-_]fault"),
+                  "AKM_IRQ": get_tlmm(akm_blocks, r"akm,gpio[-_]irq|akm,irq[-_]gpio|irq[-_]gpios?|gpio[-_]irq"),
+                  "AKM_RST": get_tlmm(akm_blocks, r"akm,gpio[-_](?:reset|rst)|akm,(?:reset|rst)[-_]gpio|(?:reset|rst)[-_]gpios?"),
               }
-              { print }
-            ' drivers/misc/Kconfig > drivers/misc/Kconfig.tmp
-            mv drivers/misc/Kconfig.tmp drivers/misc/Kconfig
-          fi
 
-          if ! grep -q "xiaomi-drv8846.o" drivers/misc/Makefile; then
-            echo 'obj-$(CONFIG_XIAOMI_DRV8846_MOTOR) += xiaomi-drv8846.o' >> drivers/misc/Makefile
-          fi
+              print("Extracted raphael pins from cnb:", pins)
 
-          # 2. Idempotently wire drivers/iio/magnetometer/{Kconfig,Makefile}
-          if ! grep -q "config AK09970" drivers/iio/magnetometer/Kconfig; then
-            awk '
-              /^endmenu/ && !done {
-                print "config AK09970"
-                print "\ttristate \"AKM AK09970 3D Digital Hall Sensor\""
-                print "\tdepends on I2C"
-                print "\thelp"
-                print "\t  Support AKM AK09970 3D Hall sensor on Xiaomi raphael."
-                print ""
-                done = 1
+              required = ["NFC_IRQ", "NFC_VEN", "NFC_FIRM", "MOTOR_SLEEP", "MOTOR_DIR", "MOTOR_M0", "MOTOR_M1", "AKM_IRQ"]
+              missing = [k for k in required if not pins[k]]
+              if missing:
+                  print(f"\nERROR: Missing required GPIOs: {missing}")
+                  for label, blks in [("NFC", nfc_blocks), ("MOTOR", motor_blocks), ("AKM", akm_blocks)]:
+                      print(f"\n--- {label} blocks found ({len(blks)}) ---")
+                      for rank, rel, txt in blks[:3]:
+                          print(f"[rank={rank}] {rel}:\n{txt}\n")
+                  sys.exit(1)
+
+              # Compute 0-based channel index for 0xbc00 in pm8150l LPG data
+              pwm_chan = "3"
+              lpg_file = Path("drivers/leds/rgb/leds-qcom-lpg.c")
+              if lpg_file.exists():
+                  lpg_txt = lpg_file.read_text()
+                  m_blk = re.search(r"pm8150l_(?:lpg_)?data\s*=\s*\{(.*?)\};", lpg_txt, re.DOTALL)
+                  if m_blk:
+                      bases = re.findall(r"\.base\s*=\s*(0x[0-9a-fA-F]+)", m_blk.group(1))
+                      if "0xbc00" in [b.lower() for b in bases]:
+                          pwm_chan = str([b.lower() for b in bases].index("0xbc00"))
+              print("Resolved pm8150l_lpg 0xbc00 channel index:", pwm_chan)
+
+              replacements = {
+                  "__PWM_BC00_CHAN__": pwm_chan,
+                  "__NFC_IRQ_GPIO__": pins["NFC_IRQ"],
+                  "__NFC_VEN_GPIO__": pins["NFC_VEN"],
+                  "__NFC_FIRM_GPIO__": pins["NFC_FIRM"],
+                  "__MOTOR_SLEEP_GPIO__": pins["MOTOR_SLEEP"],
+                  "__MOTOR_DIR_GPIO__": pins["MOTOR_DIR"],
+                  "__MOTOR_M0_GPIO__": pins["MOTOR_M0"],
+                  "__MOTOR_M1_GPIO__": pins["MOTOR_M1"],
+                  "__AKM_IRQ_GPIO__": pins["AKM_IRQ"],
               }
-              { print }
-            ' drivers/iio/magnetometer/Kconfig > drivers/iio/magnetometer/Kconfig.tmp
-            mv drivers/iio/magnetometer/Kconfig.tmp drivers/iio/magnetometer/Kconfig
-          fi
+              for tok, val in replacements.items():
+                  dtsi = dtsi.replace(tok, val)
 
-          if ! grep -q "ak09970.o" drivers/iio/magnetometer/Makefile; then
-            echo 'obj-$(CONFIG_AK09970) += ak09970.o' >> drivers/iio/magnetometer/Makefile
-          fi
+              if pins["MOTOR_FAULT"]:
+                  dtsi = dtsi.replace(
+                      "__MOTOR_FAULT_PROP__",
+                      f"fault-gpios = <&tlmm {pins['MOTOR_FAULT']} GPIO_ACTIVE_LOW>;",
+                  )
+              else:
+                  dtsi = dtsi.replace("__MOTOR_FAULT_PROP__", "")
 
-          # 3. Resolve exact raphael TLMM GPIOs from Evolution-X cnb if placeholders remain
-          DTSI="arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael-phase1.dtsi"
-          MAIN_DTS="arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts"
+              if pins["AKM_RST"]:
+                  dtsi = dtsi.replace(
+                      "__AKM_RESET_PROP__",
+                      f"reset-gpios = <&tlmm {pins['AKM_RST']} GPIO_ACTIVE_LOW>;",
+                  )
+                  dtsi = dtsi.replace(
+                      "__AKM_RESET_PINCTRL__",
+                      f'rst-pins {{ pins = "gpio{pins["AKM_RST"]}"; function = "gpio"; drive-strength = <2>; bias-disable; }};',
+                  )
+              else:
+                  dtsi = dtsi.replace("__AKM_RESET_PROP__", "")
+                  dtsi = dtsi.replace("__AKM_RESET_PINCTRL__", "")
 
-          if grep -q "__NFC_IRQ_GPIO__" "$DTSI"; then
-            git clone --depth=1 -b cnb \
-              https://github.com/Evolution-X-Devices/kernel_xiaomi_raphael.git /tmp/ref-4.14
+              dtsi_path.write_text(dtsi)
 
-            extract_gpio() {
-              local prop_regex="$1"
-              local val=""
-              for pat in "*raphael*" "*xiaomi*sm8150*" "*msmnile*"; do
-                local flist
-                flist=$(find /tmp/ref-4.14/arch/arm64/boot/dts -type f -iname "$pat" 2>/dev/null || true)
-                if [ -n "$flist" ]; then
-                  val=$(grep -h -E "$prop_regex" $flist 2>/dev/null \
-                    | sed -n 's/.*<&tlmm[[:space:]]\+\([0-9]\+\).*/\1/p' | tail -n 1)
-                  [ -n "$val" ] && break
-                fi
-              done
-              echo "$val"
-            }
-
-            NFC_IRQ=$(extract_gpio "qcom,nq-irq[[:space:]]*=")
-            NFC_VEN=$(extract_gpio "qcom,nq-ven[[:space:]]*=")
-            NFC_FIRM=$(extract_gpio "qcom,nq-firm[[:space:]]*=")
-
-            MOTOR_SLEEP=$(extract_gpio "motor,gpio-(sleep|enable|en)[[:space:]]*=")
-            MOTOR_DIR=$(extract_gpio "motor,gpio-dir[[:space:]]*=")
-            MOTOR_M0=$(extract_gpio "motor,gpio-mode0[[:space:]]*=")
-            MOTOR_M1=$(extract_gpio "motor,gpio-mode1[[:space:]]*=")
-            MOTOR_FAULT=$(extract_gpio "motor,gpio-fault[[:space:]]*=")
-
-            AKM_IRQ=$(extract_gpio "akm,gpio[_-]irq[[:space:]]*=")
-            AKM_RST=$(extract_gpio "akm,gpio[_-](reset|rst)[[:space:]]*=")
-
-            # Compute exact 0-based channel index of 0xbc00 in pm8150l_lpg_data
-            PWM_CHAN=$(awk '
-              /pm8150l_data|pm8150l_lpg_data/ { in_blk=1 }
-              in_blk && /\.channels[[:space:]]*=/ { in_ch=1; idx=0 }
-              in_ch && /\.base[[:space:]]*=/ {
-                if ($0 ~ /0xbc00/) { print idx; exit }
-                idx++
-              }
-              in_ch && /\};/ { in_ch=0; in_blk=0 }
-            ' drivers/leds/rgb/leds-qcom-lpg.c)
-            PWM_CHAN="${PWM_CHAN:-3}"
-
-            echo "Extracted raphael pins from cnb:"
-            echo "  NFC:   irq=$NFC_IRQ ven=$NFC_VEN firm=$NFC_FIRM"
-            echo "  MOTOR: sleep=$MOTOR_SLEEP dir=$MOTOR_DIR m0=$MOTOR_M0 m1=$MOTOR_M1 fault=$MOTOR_FAULT pwm_chan=$PWM_CHAN"
-            echo "  AKM:   irq=$AKM_IRQ rst=$AKM_RST"
-
-            for req in "$NFC_IRQ" "$NFC_VEN" "$NFC_FIRM" "$MOTOR_SLEEP" "$MOTOR_DIR" "$MOTOR_M0" "$MOTOR_M1" "$AKM_IRQ"; do
-              if [ -z "$req" ]; then
-                echo "ERROR: Missing required GPIO in cnb reference DTS!" >&2
-                exit 1
-              fi
-            done
-
-            sed -i \
-              -e "s/__PWM_BC00_CHAN__/$PWM_CHAN/g" \
-              -e "s/__NFC_IRQ_GPIO__/$NFC_IRQ/g" \
-              -e "s/__NFC_VEN_GPIO__/$NFC_VEN/g" \
-              -e "s/__NFC_FIRM_GPIO__/$NFC_FIRM/g" \
-              -e "s/__MOTOR_SLEEP_GPIO__/$MOTOR_SLEEP/g" \
-              -e "s/__MOTOR_DIR_GPIO__/$MOTOR_DIR/g" \
-              -e "s/__MOTOR_M0_GPIO__/$MOTOR_M0/g" \
-              -e "s/__MOTOR_M1_GPIO__/$MOTOR_M1/g" \
-              -e "s/__AKM_IRQ_GPIO__/$AKM_IRQ/g" \
-              "$DTSI"
-
-            if [ -n "$MOTOR_FAULT" ]; then
-              sed -i "s|__MOTOR_FAULT_PROP__|fault-gpios = <\&tlmm $MOTOR_FAULT GPIO_ACTIVE_LOW>;|" "$DTSI"
-            else
-              sed -i "s|__MOTOR_FAULT_PROP__||" "$DTSI"
-            fi
-
-            if [ -n "$AKM_RST" ]; then
-              sed -i "s|__AKM_RESET_PROP__|reset-gpios = <\&tlmm $AKM_RST GPIO_ACTIVE_LOW>;|" "$DTSI"
-              sed -i "s|__AKM_RESET_PINCTRL__|rst-pins { pins = \"gpio$AKM_RST\"; function = \"gpio\"; drive-strength = <2>; bias-disable; };|" "$DTSI"
-            else
-              sed -i "s|__AKM_RESET_PROP__||" "$DTSI"
-              sed -i "s|__AKM_RESET_PINCTRL__||" "$DTSI"
-            fi
-          fi
-
-          if [ -f "$MAIN_DTS" ] && ! grep -q "sm8150-xiaomi-raphael-phase1.dtsi" "$MAIN_DTS"; then
-            echo '#include "sm8150-xiaomi-raphael-phase1.dtsi"' >> "$MAIN_DTS"
-          fi
+          # 3. Include phase1 dtsi from main raphael DTS
+          main_dts = Path("arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts")
+          if main_dts.exists():
+              txt = main_dts.read_text()
+              inc = '#include "sm8150-xiaomi-raphael-phase1.dtsi"'
+              if inc not in txt:
+                  main_dts.write_text(txt.rstrip() + "\n" + inc + "\n")
+          PY
 
           # 4. Commit resolved wiring back to your branch if anything changed
           if ! git diff --quiet; then
@@ -160,7 +244,8 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add drivers/misc/Kconfig drivers/misc/Makefile \
                     drivers/iio/magnetometer/Kconfig drivers/iio/magnetometer/Makefile \
-                    "$DTSI" "$MAIN_DTS"
+                    arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael-phase1.dtsi \
+                    arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
             git commit -m "arm64: dts: qcom: raphael: Auto-wire Phase 1 NFC, DRV8846 & AK09970 [skip ci]"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
@@ -172,7 +257,7 @@ jobs:
             clang lld llvm make bison flex bc libssl-dev \
             libelf-dev pahole python3 cpio kmod xz-utils device-tree-compiler
 
-      - name: Configure & Build Linux 7.x for raphael
+      - name: Configure & Build Linux 7.3 for raphael
         run: |
           FRAGMENTS="raphael-phase1.config"
           [ -f arch/arm64/configs/sm8150.config ] && FRAGMENTS="sm8150.config $FRAGMENTS"
@@ -187,9 +272,9 @@ jobs:
           tar -C out/modules_staging -cJf out/raphael-modules.tar.xz lib/modules
 
       - name: Upload Ready-to-Boot Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: raphael-7.x-phase1-${{ github.sha }}
+          name: raphael-7.3-phase1-${{ github.sha }}
           path: |
             out/arch/arm64/boot/Image.gz
             out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb
