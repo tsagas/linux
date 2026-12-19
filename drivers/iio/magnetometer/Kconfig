@@ -331,4 +331,11 @@ config YAMAHA_YAS530
 	  To compile this driver as a module, choose M here: the module
 	  will be called yamaha-yas.
 
+
+config AK09970
+	tristate "AKM AK09970 3D Digital Hall Sensor"
+	depends on I2C
+	help
+	  Support AKM AK09970 3D Hall sensor on Xiaomi raphael.
+
 endmenu

@@ -1501,3 +1501,4 @@
 		};
 	};
 };
+#include "sm8150-xiaomi-raphael-phase1.dtsi"

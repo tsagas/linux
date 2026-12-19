@@ -13,13 +13,13 @@
 / {
 	popup-motor {
 		compatible = "xiaomi,raphael-drv8846";
-		pwms = <&pm8150l_lpg __PWM_BC00_CHAN__ 62500>;
+		pwms = <&pm8150l_lpg 3 62500>;
 
-		sleep-gpios = <&tlmm __MOTOR_SLEEP_GPIO__ GPIO_ACTIVE_HIGH>;
-		dir-gpios = <&tlmm __MOTOR_DIR_GPIO__ GPIO_ACTIVE_HIGH>;
-		mode0-gpios = <&tlmm __MOTOR_M0_GPIO__ GPIO_ACTIVE_HIGH>;
-		mode1-gpios = <&tlmm __MOTOR_M1_GPIO__ GPIO_ACTIVE_HIGH>;
-		__MOTOR_FAULT_PROP__
+		sleep-gpios = <&tlmm 35 GPIO_ACTIVE_HIGH>;
+		dir-gpios = <&tlmm 9 GPIO_ACTIVE_HIGH>;
+		mode0-gpios = <&tlmm 21 GPIO_ACTIVE_HIGH>;
+		mode1-gpios = <&tlmm 33 GPIO_ACTIVE_HIGH>;
+		
 
 		xiaomi,period-ns = <62500>;
 		xiaomi,up-duration-ms = <770>;
@@ -61,9 +61,9 @@
 		compatible = "nxp,nxp-nci-i2c";
 		reg = <0x28>;
 
-		interrupts-extended = <&tlmm __NFC_IRQ_GPIO__ IRQ_TYPE_LEVEL_HIGH>;
-		enable-gpios = <&tlmm __NFC_VEN_GPIO__ GPIO_ACTIVE_HIGH>;
-		firmware-gpios = <&tlmm __NFC_FIRM_GPIO__ GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&tlmm 47 IRQ_TYPE_LEVEL_HIGH>;
+		enable-gpios = <&tlmm 41 GPIO_ACTIVE_HIGH>;
+		firmware-gpios = <&tlmm 48 GPIO_ACTIVE_HIGH>;
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&nfc_tlmm_default>;
@@ -78,8 +78,8 @@
 		compatible = "akm,ak09970";
 		reg = <0x0c>;
 
-		interrupts-extended = <&tlmm __AKM_IRQ_GPIO__ IRQ_TYPE_EDGE_FALLING>;
-		__AKM_RESET_PROP__
+		interrupts-extended = <&tlmm 27 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&tlmm 11 GPIO_ACTIVE_LOW>;
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&ak09970_tlmm_default>;
@@ -89,14 +89,14 @@
 &tlmm {
 	nfc_tlmm_default: nfc-tlmm-default-state {
 		irq-pins {
-			pins = "gpio__NFC_IRQ_GPIO__";
+			pins = "gpio47";
 			function = "gpio";
 			drive-strength = <2>;
 			bias-pull-down;
 		};
 
 		ctrl-pins {
-			pins = "gpio__NFC_VEN_GPIO__", "gpio__NFC_FIRM_GPIO__";
+			pins = "gpio41", "gpio48";
 			function = "gpio";
 			drive-strength = <2>;
 			bias-disable;
@@ -105,8 +105,8 @@
 
 	popup_motor_tlmm_default: popup-motor-tlmm-default-state {
 		ctrl-pins {
-			pins = "gpio__MOTOR_SLEEP_GPIO__", "gpio__MOTOR_DIR_GPIO__",
-			       "gpio__MOTOR_M0_GPIO__", "gpio__MOTOR_M1_GPIO__";
+			pins = "gpio35", "gpio9",
+			       "gpio21", "gpio33";
 			function = "gpio";
 			drive-strength = <2>;
 			bias-disable;
@@ -115,11 +115,11 @@
 
 	ak09970_tlmm_default: ak09970-tlmm-default-state {
 		irq-pins {
-			pins = "gpio__AKM_IRQ_GPIO__";
+			pins = "gpio27";
 			function = "gpio";
 			drive-strength = <2>;
 			bias-pull-up;
 		};
-		__AKM_RESET_PINCTRL__
+		rst-pins { pins = "gpio11"; function = "gpio"; drive-strength = <2>; bias-disable; };
 	};
 };
