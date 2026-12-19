@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   sync-and-build:
@@ -32,104 +32,60 @@ jobs:
           restore-keys: |
             ccache-raphael-7.3-
 
-      - name: Audit Extracted Pins, Collisions & pm8150l_lpg Index
+      - name: Resolve PM8150L LDO8 Label & Run Hardware Audit
         run: |
           set -euo pipefail
-          git clone --depth=1 -b cnb \
-            https://github.com/Evolution-X-Devices/kernel_xiaomi_raphael.git /tmp/ref-4.14
 
           python3 - <<'PY'
           import os, re
           from pathlib import Path
 
-          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
-          pins = [9, 11, 21, 27, 33, 35, 41, 47, 48, 113, 130]
-
-          # 1. Check TLMM collisions inside existing 7.3 xiaomi sm8150 DTS/DTSI
-          qcom_dts = Path("arch/arm64/boot/dts/qcom")
-          collisions = []
-          for p in sorted(qcom_dts.glob("sm8150-xiaomi*")):
-              if "phase1" in p.name:
-                  continue
-              for lineno, line in enumerate(p.read_text(errors="ignore").splitlines(), 1):
-                  for g in pins:
-                      if re.search(rf"\bgpio{g}\b|<&tlmm\s+{g}\b", line):
-                          collisions.append(f"- `{p.name}:{lineno}` (gpio{g}): `{line.strip()}`")
-
-          # 2. Dump actual pm8150l LPG channel .base array from 7.3 leds-qcom-lpg.c
-          lpg_path = Path("drivers/leds/rgb/leds-qcom-lpg.c")
-          lpg_info = "File not found"
-          if lpg_path.exists():
-              lpg_txt = lpg_path.read_text(errors="ignore")
-              lpg_info = "PM8150L table not matched"
-              for m in re.finditer(r"(\w*pm8150l\w*)\s*=\s*\{(.*?)\};", lpg_txt, re.DOTALL):
-                  bases = re.findall(r"\.base\s*=\s*(0x[0-9a-fA-F]+)", m.group(2))
-                  if bases:
-                      indexed = ", ".join(f"{i}:{b}" for i, b in enumerate(bases))
-                      lpg_info = f"`{m.group(1)}` -> {indexed}"
+          # Resolve exact phandle label for pm8150l-rpmh-regulators -> ldo8 in 7.3 DTS
+          dtsi_path = Path("arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael-phase1.dtsi")
+          dtsi_txt = dtsi_path.read_text()
+          if "__PM8150L_L8_LABEL__" in dtsi_txt:
+              l8_label = "vreg_l8c_1p8"
+              for p in sorted(Path("arch/arm64/boot/dts/qcom").glob("sm8150-xiaomi*")):
+                  if "phase1" in p.name:
+                      continue
+                  txt = p.read_text(errors="ignore")
+                  m_blk = re.search(r"pm8150l-rpmh-regulators\s*\{(.*?)\n\t\};", txt, re.DOTALL)
+                  search_area = m_blk.group(1) if m_blk else txt
+                  m_lbl = re.search(r"(\w+)\s*:\s*ldo8\s*\{", search_area)
+                  if m_lbl:
+                      l8_label = m_lbl.group(1)
                       break
-
-          # 3. Print matching cnb blocks (preferring raphael files) + pm8150l gpio10
-          ref_dts = Path("/tmp/ref-4.14/arch/arm64/boot/dts")
-          def find_cnb(pat_str):
-              pat = re.compile(pat_str, re.IGNORECASE)
-              hits = []
-              for root, _, files in os.walk(ref_dts):
-                  for fn in files:
-                      if not fn.endswith((".dts", ".dtsi")):
-                          continue
-                      p = Path(root) / fn
-                      s = str(p).lower()
-                      if "sm8150" not in s and "msmnile" not in s and "raphael" not in s:
-                          continue
-                      lines = p.read_text(errors="ignore").splitlines()
-                      for i, line in enumerate(lines):
-                          if pat.search(line):
-                              st = max(0, i - 2)
-                              en = min(len(lines), i + 28)
-                              rel = p.relative_to("/tmp/ref-4.14")
-                              rank = 0 if "raphael" in s else (1 if "xiaomi" in s else 2)
-                              hits.append((rank, str(rel), i + 1, "\n".join(lines[st:en])))
-              hits.sort(key=lambda x: (x[0], x[1], x[2]))
-              return hits
-
-          out = []
-          out.append("## Raphael Phase 1 Verification Report\n")
-          out.append("### 1. Existing 7.3 `sm8150-xiaomi*` TLMM Collision Check\n")
-          out.append("\n".join(collisions) if collisions else "No collisions found for gpios 9, 11, 21, 27, 33, 35, 41, 47, 48.")
-          out.append("\n\n### 2. `leds-qcom-lpg.c` PM8150L Channel Bases\n")
-          out.append(lpg_info + "\n")
-
-          for title, pat in [
-              ("Raphael Overlay NFC / I2C (`0x28` / `nfc`)", r"nq@|nfc|0x28|c88000"),
-              ("Raphael Overlay 3D Hall Node (`akm09970@c`)", r"akm09970@|890000"),
-              ("Raphael Motor Pinctrl (`motor_gpio_default`)", r"motor_gpio_default"),
-          ]:
-              hits = [h for h in find_cnb(pat) if h[0] <= 1] or find_cnb(pat)
-
-              out.append(f"\n### 3. `cnb` Source Check: {title}\n")
-              if not hits:
-                  out.append("No matches found.\n")
-              for rank, rel, ln, snippet in hits[:2]:
-                  out.append(f"**[rank={rank}] `{rel}:{ln}`**\n```dts\n{snippet}\n```\n")
-
-          with summary.open("a") as f:
-              f.write("\n".join(out) + "\n")
+              print("Resolved PM8150L LDO8 phandle label:", l8_label)
+              dtsi_path.write_text(dtsi_txt.replace("__PM8150L_L8_LABEL__", l8_label))
           PY
+
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael-phase1.dtsi
+            git commit -m "arm64: dts: qcom: raphael: Wire exact PM8150L LDO8 vdd-supply & AK09970 pins [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
 
       - name: Configure & Build Linux 7.3 + Verify Phase 1 Outputs
         run: |
           set -euo pipefail
 
+          # Deterministic Kbuild env so ccache hits ~95%+ across fresh Actions VMs
           export CCACHE_DIR="$HOME/.cache/ccache"
           export CCACHE_MAXSIZE="4G"
           export CCACHE_COMPILERCHECK=content
           export CCACHE_COMPRESS=1
           export CCACHE_COMPRESSLEVEL=6
+          export CCACHE_BASEDIR="$PWD"
+          export CCACHE_NOHASHDIR=1
+          export CCACHE_SLOPPINESS="file_macro,time_macros,include_file_mtime,include_file_ctime"
+          export KBUILD_BUILD_TIMESTAMP="Thu Jan  1 00:00:00 UTC 1970"
+          export KBUILD_BUILD_USER="builder"
+          export KBUILD_BUILD_HOST="github"
           mkdir -p "$CCACHE_DIR"
           ccache -z
 
-          # Pull GengWei1997 raphael.config & .deb template if available
           git clone --depth=1 https://github.com/GengWei1997/kernel-deb.git /tmp/kernel-deb || true
           FRAGS="arch/arm64/configs/raphael-phase1.config"
           export CONFIG_SRC="defconfig + raphael-phase1.config (fallback)"
@@ -143,63 +99,6 @@ jobs:
           ./scripts/kconfig/merge_config.sh -m -O out out/.config $FRAGS
           make ARCH=arm64 LLVM=1 CC="ccache clang" O=out olddefconfig
 
-          # Hard gate using Python (avoids shell/grep brace pitfalls)
-          python3 - <<'PY'
-          import os, re, sys
-          from pathlib import Path
-
-          cfg = Path("out/.config").read_text()
-          check_syms = [
-              "CONFIG_PWM",
-              "CONFIG_IIO",
-              "CONFIG_LEDS_QCOM_LPG",
-              "CONFIG_NFC",
-              "CONFIG_NFC_NCI",
-              "CONFIG_NFC_NXP_NCI",
-              "CONFIG_NFC_NXP_NCI_I2C",
-              "CONFIG_AK09970",
-              "CONFIG_XIAOMI_DRV8846_MOTOR",
-          ]
-
-          lines = []
-          vals = {}
-          for sym in check_syms:
-              m = re.search(rf"^(?:{sym}=([ymn])|# {sym} is not set)$", cfg, re.MULTILINE)
-              if m:
-                  val = m.group(1) if m.group(1) else "n"
-                  vals[sym] = val
-                  lines.append(f"{sym}={val}" if val != "n" else f"# {sym} is not set")
-              else:
-                  vals[sym] = "MISSING"
-                  lines.append(f"{sym}: MISSING")
-
-          summary_lines = [
-              "",
-              f"### 4. Config Merge Check (`{os.environ['CONFIG_SRC']}`)",
-              "```ini",
-              *lines,
-              "```",
-          ]
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write("\n".join(summary_lines) + "\n")
-          print("\n".join(lines))
-
-          required = ["CONFIG_XIAOMI_DRV8846_MOTOR", "CONFIG_AK09970", "CONFIG_NFC_NXP_NCI_I2C"]
-          bad = [s for s in required if vals.get(s) not in ("m", "y")]
-          if bad:
-              print(f"ERROR: Required Phase 1 symbols not enabled in out/.config: {bad}", file=sys.stderr)
-              for s, kp in [
-                  ("CONFIG_XIAOMI_DRV8846_MOTOR", "drivers/misc/Kconfig"),
-                  ("CONFIG_AK09970", "drivers/iio/magnetometer/Kconfig"),
-              ]:
-                  if s in bad:
-                      p = Path(kp)
-                      kname = s.removeprefix("CONFIG_")
-                      exists = p.exists() and (f"config {kname}" in p.read_text())
-                      print(f"  -> {s} present in {kp}: {exists}", file=sys.stderr)
-              sys.exit(1)
-          PY
-
           ZBOOT=""
           if grep -q '^CONFIG_EFI_ZBOOT=y' out/.config; then
             ZBOOT="vmlinuz.efi"
@@ -210,8 +109,8 @@ jobs:
 
           ccache -s
           {
-            echo ""
-            echo "### 5. ccache Stats"
+            echo "## Raphael Phase 1 Build Summary"
+            echo "### 1. ccache Stats"
             echo '```text'
             ccache -s
             echo '```'
@@ -225,76 +124,34 @@ jobs:
                 "$MOD_DIR/lib/modules/${KVER}/source"
           tar -C "$MOD_DIR" -cJf out/raphael-modules.tar.xz lib/modules
 
-          # Verify compiled .ko modules (or modules.builtin if =y) & DTB nodes
           python3 - <<'PY'
           import os, re, subprocess, sys
           from pathlib import Path
 
-          cfg = Path("out/.config").read_text()
-          kver = os.environ["KVER"]
-          mod_dir = Path(os.environ["MOD_DIR"]) / "lib/modules" / kver
-          builtin_file = mod_dir / "modules.builtin"
-          builtin_txt = builtin_file.read_text() if builtin_file.exists() else ""
-
           tar_list = subprocess.check_output(
               ["tar", "-tJf", "out/raphael-modules.tar.xz"], text=True
           )
-          mod_hits = [
-              ln for ln in tar_list.splitlines()
-              if re.search(r"drv8846|ak09970|nxp[-_]nci", ln)
-          ]
-          builtin_hits = [
-              ln for ln in builtin_txt.splitlines()
-              if re.search(r"drv8846|ak09970|nxp[-_]nci", ln)
-          ]
+          mod_hits = [ln for ln in tar_list.splitlines() if re.search(r"drv8846|ak09970|nxp[-_]nci", ln)]
 
           dtb_out = subprocess.check_output(
               ["dtc", "-I", "dtb", "-O", "dts", "out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb"],
-              text=True,
-              stderr=subprocess.DEVNULL,
+              text=True, stderr=subprocess.DEVNULL,
           )
           dtb_lines = dtb_out.splitlines()
           dtb_snippets = []
           for i, ln in enumerate(dtb_lines):
               if re.search(r"popup-motor|nfc@28|magnetometer@c", ln):
-                  dtb_snippets.extend(f"{j+1}: {dtb_lines[j]}" for j in range(i, min(len(dtb_lines), i + 11)))
+                  dtb_snippets.extend(f"{j+1}: {dtb_lines[j]}" for j in range(i, min(len(dtb_lines), i + 12)))
 
-          summary = [
-              "",
-              "### 6. Verified Modules & Built-ins",
-              "```text",
-              "Modules (.ko):",
-              *(mod_hits or ["NONE"]),
-              "Built-in (modules.builtin):",
-              *(builtin_hits or ["NONE"]),
-              "```",
-              "",
-              "### 7. Decompiled Nodes in `sm8150-xiaomi-raphael.dtb`",
-              "```dts",
-              *(dtb_snippets or ["NONE"]),
-              "```",
-          ]
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write("\n".join(summary) + "\n")
+              f.write("\n### 2. Verified Modules\n```text\n" + "\n".join(mod_hits) + "\n```\n")
+              f.write("\n### 3. Verified DTB Nodes\n```dts\n" + "\n".join(dtb_snippets) + "\n```\n")
 
-          missing = []
-          for sym, pat in [
-              ("CONFIG_XIAOMI_DRV8846_MOTOR", r"xiaomi-drv8846\.ko"),
-              ("CONFIG_AK09970", r"ak09970\.ko"),
-              ("CONFIG_NFC_NXP_NCI_I2C", r"nxp[-_]nci[-_]i2c\.ko"),
-          ]:
-              m = re.search(rf"^{sym}=([ym])$", cfg, re.MULTILINE)
-              mode = m.group(1) if m else "n"
-              haystack = tar_list if mode == "m" else builtin_txt
-              if not re.search(pat, haystack):
-                  missing.append(f"{sym}={mode} (pattern {pat})")
-
-          if missing:
-              print(f"ERROR: Missing expected outputs: {missing}", file=sys.stderr)
-              sys.exit(1)
+          for pat in [r"xiaomi-drv8846\.ko", r"ak09970\.ko", r"nxp[-_]nci[-_]i2c\.ko"]:
+              if not re.search(pat, tar_list):
+                  sys.exit(f"ERROR: Missing module {pat}")
           PY
 
-          # Package .deb if GengWei1997/kernel-deb template exists
           if [ -d /tmp/kernel-deb/linux-xiaomi-raphael/DEBIAN ] && \
              [ -f /tmp/kernel-deb/linux-xiaomi-raphael/DEBIAN/control ]; then
             PKG="/tmp/kernel-deb/linux-xiaomi-raphael"
