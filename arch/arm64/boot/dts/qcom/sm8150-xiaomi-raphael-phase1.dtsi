@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Phase 1 peripherals for Xiaomi Mi 9T Pro / Redmi K20 Pro (raphael):
+ *  - NXP NCI NFC on &i2c19 (0xc88000, reg 0x28)
+ *  - TI DRV8846 PWM pop-up stepper motor on PM8150L GPIO10 / &pm8150l_lpg
+ *  - AKM AK09970 3D Hall sensor on &i2c4 (0x890000, reg 0x0c)
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+
+/ {
+	popup-motor {
+		compatible = "xiaomi,raphael-drv8846";
+		pwms = <&pm8150l_lpg __PWM_BC00_CHAN__ 62500>;
+
+		sleep-gpios = <&tlmm __MOTOR_SLEEP_GPIO__ GPIO_ACTIVE_HIGH>;
+		dir-gpios = <&tlmm __MOTOR_DIR_GPIO__ GPIO_ACTIVE_HIGH>;
+		mode0-gpios = <&tlmm __MOTOR_M0_GPIO__ GPIO_ACTIVE_HIGH>;
+		mode1-gpios = <&tlmm __MOTOR_M1_GPIO__ GPIO_ACTIVE_HIGH>;
+		__MOTOR_FAULT_PROP__
+
+		xiaomi,period-ns = <62500>;
+		xiaomi,up-duration-ms = <770>;
+		xiaomi,down-duration-ms = <990>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&popup_motor_pwm_default &popup_motor_tlmm_default>;
+	};
+};
+
+&pm8150l_lpg {
+	status = "okay";
+};
+
+&pm8150l_gpios {
+	popup_motor_pwm_default: popup-motor-pwm-state {
+		pins = "gpio10";
+		function = PMIC_GPIO_FUNC_FUNC1;
+		output-low;
+		power-source = <0>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+		bias-disable;
+	};
+};
+
+&qupv3_id_0 {
+	status = "okay";
+};
+
+&qupv3_id_2 {
+	status = "okay";
+};
+
+&i2c19 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	nfc@28 {
+		compatible = "nxp,nxp-nci-i2c";
+		reg = <0x28>;
+
+		interrupts-extended = <&tlmm __NFC_IRQ_GPIO__ IRQ_TYPE_LEVEL_HIGH>;
+		enable-gpios = <&tlmm __NFC_VEN_GPIO__ GPIO_ACTIVE_HIGH>;
+		firmware-gpios = <&tlmm __NFC_FIRM_GPIO__ GPIO_ACTIVE_HIGH>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&nfc_tlmm_default>;
+	};
+};
+
+&i2c4 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	magnetometer@c {
+		compatible = "akm,ak09970";
+		reg = <0x0c>;
+
+		interrupts-extended = <&tlmm __AKM_IRQ_GPIO__ IRQ_TYPE_EDGE_FALLING>;
+		__AKM_RESET_PROP__
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&ak09970_tlmm_default>;
+	};
+};
+
+&tlmm {
+	nfc_tlmm_default: nfc-tlmm-default-state {
+		irq-pins {
+			pins = "gpio__NFC_IRQ_GPIO__";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		ctrl-pins {
+			pins = "gpio__NFC_VEN_GPIO__", "gpio__NFC_FIRM_GPIO__";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
+	popup_motor_tlmm_default: popup-motor-tlmm-default-state {
+		ctrl-pins {
+			pins = "gpio__MOTOR_SLEEP_GPIO__", "gpio__MOTOR_DIR_GPIO__",
+			       "gpio__MOTOR_M0_GPIO__", "gpio__MOTOR_M1_GPIO__";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
+	ak09970_tlmm_default: ak09970-tlmm-default-state {
+		irq-pins {
+			pins = "gpio__AKM_IRQ_GPIO__";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+		__AKM_RESET_PINCTRL__
+	};
+};
