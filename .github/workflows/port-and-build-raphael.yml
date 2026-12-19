@@ -1,0 +1,196 @@
+name: Auto-Sync raphael DTS & Build Linux 7.x
+
+on:
+  push:
+    branches: [ "main", "master", "raphael-*" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Linux 7.x Fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Auto-Wire Kconfig, Makefile & Exact 4.14 (cnb) TLMM Pins
+        run: |
+          set -euo pipefail
+
+          # 1. Idempotently wire drivers/misc/{Kconfig,Makefile}
+          if ! grep -q "XIAOMI_DRV8846_MOTOR" drivers/misc/Kconfig; then
+            awk '
+              /^endmenu/ && !done {
+                print "config XIAOMI_DRV8846_MOTOR"
+                print "\ttristate \"Xiaomi DRV8846 PWM pop-up camera stepper motor driver\""
+                print "\tdepends on GPIOLIB && PWM && OF"
+                print "\thelp"
+                print "\t  Support TI DRV8846 pop-up camera stepper motor on Xiaomi raphael."
+                print ""
+                done = 1
+              }
+              { print }
+            ' drivers/misc/Kconfig > drivers/misc/Kconfig.tmp
+            mv drivers/misc/Kconfig.tmp drivers/misc/Kconfig
+          fi
+
+          if ! grep -q "xiaomi-drv8846.o" drivers/misc/Makefile; then
+            echo 'obj-$(CONFIG_XIAOMI_DRV8846_MOTOR) += xiaomi-drv8846.o' >> drivers/misc/Makefile
+          fi
+
+          # 2. Idempotently wire drivers/iio/magnetometer/{Kconfig,Makefile}
+          if ! grep -q "config AK09970" drivers/iio/magnetometer/Kconfig; then
+            awk '
+              /^endmenu/ && !done {
+                print "config AK09970"
+                print "\ttristate \"AKM AK09970 3D Digital Hall Sensor\""
+                print "\tdepends on I2C"
+                print "\thelp"
+                print "\t  Support AKM AK09970 3D Hall sensor on Xiaomi raphael."
+                print ""
+                done = 1
+              }
+              { print }
+            ' drivers/iio/magnetometer/Kconfig > drivers/iio/magnetometer/Kconfig.tmp
+            mv drivers/iio/magnetometer/Kconfig.tmp drivers/iio/magnetometer/Kconfig
+          fi
+
+          if ! grep -q "ak09970.o" drivers/iio/magnetometer/Makefile; then
+            echo 'obj-$(CONFIG_AK09970) += ak09970.o' >> drivers/iio/magnetometer/Makefile
+          fi
+
+          # 3. Resolve exact raphael TLMM GPIOs from Evolution-X cnb if placeholders remain
+          DTSI="arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael-phase1.dtsi"
+          MAIN_DTS="arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts"
+
+          if grep -q "__NFC_IRQ_GPIO__" "$DTSI"; then
+            git clone --depth=1 -b cnb \
+              https://github.com/Evolution-X-Devices/kernel_xiaomi_raphael.git /tmp/ref-4.14
+
+            extract_gpio() {
+              local prop_regex="$1"
+              local val=""
+              for pat in "*raphael*" "*xiaomi*sm8150*" "*msmnile*"; do
+                local flist
+                flist=$(find /tmp/ref-4.14/arch/arm64/boot/dts -type f -iname "$pat" 2>/dev/null || true)
+                if [ -n "$flist" ]; then
+                  val=$(grep -h -E "$prop_regex" $flist 2>/dev/null \
+                    | sed -n 's/.*<&tlmm[[:space:]]\+\([0-9]\+\).*/\1/p' | tail -n 1)
+                  [ -n "$val" ] && break
+                fi
+              done
+              echo "$val"
+            }
+
+            NFC_IRQ=$(extract_gpio "qcom,nq-irq[[:space:]]*=")
+            NFC_VEN=$(extract_gpio "qcom,nq-ven[[:space:]]*=")
+            NFC_FIRM=$(extract_gpio "qcom,nq-firm[[:space:]]*=")
+
+            MOTOR_SLEEP=$(extract_gpio "motor,gpio-(sleep|enable|en)[[:space:]]*=")
+            MOTOR_DIR=$(extract_gpio "motor,gpio-dir[[:space:]]*=")
+            MOTOR_M0=$(extract_gpio "motor,gpio-mode0[[:space:]]*=")
+            MOTOR_M1=$(extract_gpio "motor,gpio-mode1[[:space:]]*=")
+            MOTOR_FAULT=$(extract_gpio "motor,gpio-fault[[:space:]]*=")
+
+            AKM_IRQ=$(extract_gpio "akm,gpio[_-]irq[[:space:]]*=")
+            AKM_RST=$(extract_gpio "akm,gpio[_-](reset|rst)[[:space:]]*=")
+
+            # Compute exact 0-based channel index of 0xbc00 in pm8150l_lpg_data
+            PWM_CHAN=$(awk '
+              /pm8150l_data|pm8150l_lpg_data/ { in_blk=1 }
+              in_blk && /\.channels[[:space:]]*=/ { in_ch=1; idx=0 }
+              in_ch && /\.base[[:space:]]*=/ {
+                if ($0 ~ /0xbc00/) { print idx; exit }
+                idx++
+              }
+              in_ch && /\};/ { in_ch=0; in_blk=0 }
+            ' drivers/leds/rgb/leds-qcom-lpg.c)
+            PWM_CHAN="${PWM_CHAN:-3}"
+
+            echo "Extracted raphael pins from cnb:"
+            echo "  NFC:   irq=$NFC_IRQ ven=$NFC_VEN firm=$NFC_FIRM"
+            echo "  MOTOR: sleep=$MOTOR_SLEEP dir=$MOTOR_DIR m0=$MOTOR_M0 m1=$MOTOR_M1 fault=$MOTOR_FAULT pwm_chan=$PWM_CHAN"
+            echo "  AKM:   irq=$AKM_IRQ rst=$AKM_RST"
+
+            for req in "$NFC_IRQ" "$NFC_VEN" "$NFC_FIRM" "$MOTOR_SLEEP" "$MOTOR_DIR" "$MOTOR_M0" "$MOTOR_M1" "$AKM_IRQ"; do
+              if [ -z "$req" ]; then
+                echo "ERROR: Missing required GPIO in cnb reference DTS!" >&2
+                exit 1
+              fi
+            done
+
+            sed -i \
+              -e "s/__PWM_BC00_CHAN__/$PWM_CHAN/g" \
+              -e "s/__NFC_IRQ_GPIO__/$NFC_IRQ/g" \
+              -e "s/__NFC_VEN_GPIO__/$NFC_VEN/g" \
+              -e "s/__NFC_FIRM_GPIO__/$NFC_FIRM/g" \
+              -e "s/__MOTOR_SLEEP_GPIO__/$MOTOR_SLEEP/g" \
+              -e "s/__MOTOR_DIR_GPIO__/$MOTOR_DIR/g" \
+              -e "s/__MOTOR_M0_GPIO__/$MOTOR_M0/g" \
+              -e "s/__MOTOR_M1_GPIO__/$MOTOR_M1/g" \
+              -e "s/__AKM_IRQ_GPIO__/$AKM_IRQ/g" \
+              "$DTSI"
+
+            if [ -n "$MOTOR_FAULT" ]; then
+              sed -i "s|__MOTOR_FAULT_PROP__|fault-gpios = <\&tlmm $MOTOR_FAULT GPIO_ACTIVE_LOW>;|" "$DTSI"
+            else
+              sed -i "s|__MOTOR_FAULT_PROP__||" "$DTSI"
+            fi
+
+            if [ -n "$AKM_RST" ]; then
+              sed -i "s|__AKM_RESET_PROP__|reset-gpios = <\&tlmm $AKM_RST GPIO_ACTIVE_LOW>;|" "$DTSI"
+              sed -i "s|__AKM_RESET_PINCTRL__|rst-pins { pins = \"gpio$AKM_RST\"; function = \"gpio\"; drive-strength = <2>; bias-disable; };|" "$DTSI"
+            else
+              sed -i "s|__AKM_RESET_PROP__||" "$DTSI"
+              sed -i "s|__AKM_RESET_PINCTRL__||" "$DTSI"
+            fi
+          fi
+
+          if [ -f "$MAIN_DTS" ] && ! grep -q "sm8150-xiaomi-raphael-phase1.dtsi" "$MAIN_DTS"; then
+            echo '#include "sm8150-xiaomi-raphael-phase1.dtsi"' >> "$MAIN_DTS"
+          fi
+
+          # 4. Commit resolved wiring back to your branch if anything changed
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add drivers/misc/Kconfig drivers/misc/Makefile \
+                    drivers/iio/magnetometer/Kconfig drivers/iio/magnetometer/Makefile \
+                    "$DTSI" "$MAIN_DTS"
+            git commit -m "arm64: dts: qcom: raphael: Auto-wire Phase 1 NFC, DRV8846 & AK09970 [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      - name: Install Clang & Kernel Build Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm make bison flex bc libssl-dev \
+            libelf-dev pahole python3 cpio kmod xz-utils device-tree-compiler
+
+      - name: Configure & Build Linux 7.x for raphael
+        run: |
+          FRAGMENTS="raphael-phase1.config"
+          [ -f arch/arm64/configs/sm8150.config ] && FRAGMENTS="sm8150.config $FRAGMENTS"
+          [ -f arch/arm64/configs/raphael.config ] && FRAGMENTS="raphael.config $FRAGMENTS"
+
+          make ARCH=arm64 LLVM=1 O=out defconfig $FRAGMENTS
+          make ARCH=arm64 LLVM=1 O=out -j"$(nproc)" \
+            Image.gz qcom/sm8150-xiaomi-raphael.dtb modules
+
+          make ARCH=arm64 LLVM=1 O=out \
+            INSTALL_MOD_PATH=modules_staging INSTALL_MOD_STRIP=1 modules_install
+          tar -C out/modules_staging -cJf out/raphael-modules.tar.xz lib/modules
+
+      - name: Upload Ready-to-Boot Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: raphael-7.x-phase1-${{ github.sha }}
+          path: |
+            out/arch/arm64/boot/Image.gz
+            out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb
+            out/raphael-modules.tar.xz
