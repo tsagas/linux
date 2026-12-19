@@ -17,12 +17,20 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Install Clang & Kernel Build Toolchain
+      - name: Install Clang, ccache & Kernel Build Toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld llvm make bison flex bc libssl-dev \
+            clang lld llvm ccache make bison flex bc libssl-dev \
             libelf-dev pahole python3 cpio kmod xz-utils device-tree-compiler
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-raphael-7.3-${{ github.sha }}
+          restore-keys: |
+            ccache-raphael-7.3-
 
       - name: Audit Extracted Pins, Collisions & pm8150l_lpg Index
         run: |
@@ -49,18 +57,21 @@ jobs:
                           collisions.append(f"- `{p.name}:{lineno}` (gpio{g}): `{line.strip()}`")
 
           # 2. Dump actual pm8150l LPG channel .base array from 7.3 leds-qcom-lpg.c
-          lpg_txt = Path("drivers/leds/rgb/leds-qcom-lpg.c").read_text(errors="ignore")
-          lpg_info = "Not found"
-          for m in re.finditer(r"(\w*pm8150l\w*)\s*=\s*\{(.*?)\};", lpg_txt, re.DOTALL):
-              bases = re.findall(r"\.base\s*=\s*(0x[0-9a-fA-F]+)", m.group(2))
-              if bases:
-                  indexed = ", ".join(f"{i}:{b}" for i, b in enumerate(bases))
-                  lpg_info = f"`{m.group(1)}` -> {indexed}"
-                  break
+          lpg_path = Path("drivers/leds/rgb/leds-qcom-lpg.c")
+          lpg_info = "File not found"
+          if lpg_path.exists():
+              lpg_txt = lpg_path.read_text(errors="ignore")
+              lpg_info = "PM8150L table not matched"
+              for m in re.finditer(r"(\w*pm8150l\w*)\s*=\s*\{(.*?)\};", lpg_txt, re.DOTALL):
+                  bases = re.findall(r"\.base\s*=\s*(0x[0-9a-fA-F]+)", m.group(2))
+                  if bases:
+                      indexed = ", ".join(f"{i}:{b}" for i, b in enumerate(bases))
+                      lpg_info = f"`{m.group(1)}` -> {indexed}"
+                      break
 
           # 3. Print matching cnb blocks (preferring raphael files) + pm8150l gpio10
           ref_dts = Path("/tmp/ref-4.14/arch/arm64/boot/dts")
-          def find_cnb(pat_str, only_raphael=False):
+          def find_cnb(pat_str):
               pat = re.compile(pat_str, re.IGNORECASE)
               hits = []
               for root, _, files in os.walk(ref_dts):
@@ -69,8 +80,6 @@ jobs:
                           continue
                       p = Path(root) / fn
                       s = str(p).lower()
-                      if only_raphael and "raphael" not in s:
-                          continue
                       if "sm8150" not in s and "msmnile" not in s and "raphael" not in s:
                           continue
                       lines = p.read_text(errors="ignore").splitlines()
@@ -112,77 +121,182 @@ jobs:
         run: |
           set -euo pipefail
 
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          export CCACHE_MAXSIZE="4G"
+          export CCACHE_COMPILERCHECK=content
+          export CCACHE_COMPRESS=1
+          export CCACHE_COMPRESSLEVEL=6
+          mkdir -p "$CCACHE_DIR"
+          ccache -z
+
           # Pull GengWei1997 raphael.config & .deb template if available
           git clone --depth=1 https://github.com/GengWei1997/kernel-deb.git /tmp/kernel-deb || true
           FRAGS="arch/arm64/configs/raphael-phase1.config"
-          CONFIG_SRC="defconfig + raphael-phase1.config (fallback)"
+          export CONFIG_SRC="defconfig + raphael-phase1.config (fallback)"
           if [ -f /tmp/kernel-deb/raphael.config ]; then
             cp /tmp/kernel-deb/raphael.config arch/arm64/configs/raphael.config
             FRAGS="arch/arm64/configs/raphael.config $FRAGS"
-            CONFIG_SRC="defconfig + kernel-deb/raphael.config + raphael-phase1.config"
+            export CONFIG_SRC="defconfig + kernel-deb/raphael.config + raphael-phase1.config"
           fi
 
-          make ARCH=arm64 LLVM=1 O=out defconfig
+          make ARCH=arm64 LLVM=1 CC="ccache clang" O=out defconfig
           ./scripts/kconfig/merge_config.sh -m -O out out/.config $FRAGS
-          make ARCH=arm64 LLVM=1 O=out olddefconfig
+          make ARCH=arm64 LLVM=1 CC="ccache clang" O=out olddefconfig
 
-          # Hard gate: fail loudly if Kconfig dropped any Phase 1 driver
+          # Hard gate using Python (avoids shell/grep brace pitfalls)
+          python3 - <<'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          cfg = Path("out/.config").read_text()
+          check_syms = [
+              "CONFIG_PWM",
+              "CONFIG_IIO",
+              "CONFIG_LEDS_QCOM_LPG",
+              "CONFIG_NFC",
+              "CONFIG_NFC_NCI",
+              "CONFIG_NFC_NXP_NCI",
+              "CONFIG_NFC_NXP_NCI_I2C",
+              "CONFIG_AK09970",
+              "CONFIG_XIAOMI_DRV8846_MOTOR",
+          ]
+
+          lines = []
+          vals = {}
+          for sym in check_syms:
+              m = re.search(rf"^(?:{sym}=([ymn])|# {sym} is not set)$", cfg, re.MULTILINE)
+              if m:
+                  val = m.group(1) if m.group(1) else "n"
+                  vals[sym] = val
+                  lines.append(f"{sym}={val}" if val != "n" else f"# {sym} is not set")
+              else:
+                  vals[sym] = "MISSING"
+                  lines.append(f"{sym}: MISSING")
+
+          summary_lines = [
+              "",
+              f"### 4. Config Merge Check (`{os.environ['CONFIG_SRC']}`)",
+              "```ini",
+              *lines,
+              "```",
+          ]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("\n".join(summary_lines) + "\n")
+          print("\n".join(lines))
+
+          required = ["CONFIG_XIAOMI_DRV8846_MOTOR", "CONFIG_AK09970", "CONFIG_NFC_NXP_NCI_I2C"]
+          bad = [s for s in required if vals.get(s) not in ("m", "y")]
+          if bad:
+              print(f"ERROR: Required Phase 1 symbols not enabled in out/.config: {bad}", file=sys.stderr)
+              for s, kp in [
+                  ("CONFIG_XIAOMI_DRV8846_MOTOR", "drivers/misc/Kconfig"),
+                  ("CONFIG_AK09970", "drivers/iio/magnetometer/Kconfig"),
+              ]:
+                  if s in bad:
+                      p = Path(kp)
+                      kname = s.removeprefix("CONFIG_")
+                      exists = p.exists() and (f"config {kname}" in p.read_text())
+                      print(f"  -> {s} present in {kp}: {exists}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+          ZBOOT=""
+          if grep -q '^CONFIG_EFI_ZBOOT=y' out/.config; then
+            ZBOOT="vmlinuz.efi"
+          fi
+
+          make ARCH=arm64 LLVM=1 CC="ccache clang" O=out -j"$(nproc)" \
+            Image.gz $ZBOOT qcom/sm8150-xiaomi-raphael.dtb modules
+
+          ccache -s
           {
             echo ""
-            echo "### 4. Config Merge Check (\`${CONFIG_SRC}\`)"
-            echo '```ini'
-            grep -E '^#? ?CONFIG_(PWM|IIO|LEDS_QCOM_LPG|NFC|NFC_NCI|NFC_NXP_NCI|NFC_NXP_NCI_I2C|AK09970|XIAOMI_DRV8846_MOTOR)[= ]' out/.config || true
+            echo "### 5. ccache Stats"
+            echo '```text'
+            ccache -s
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-          for sym in CONFIG_XIAOMI_DRV8846_MOTOR CONFIG_AK09970 CONFIG_NFC_NXP_NCI_I2C; do
-            if ! grep -qE "^${sym}=(m\vert{}y)$" out/.config; then
-              echo "ERROR: ${sym} was dropped from out/.config!" >&2
-              exit 1
-            fi
-          done
-
-          ZBOOT=""
-          grep -q '^CONFIG_EFI_ZBOOT=y' out/.config && ZBOOT="vmlinuz.efi"
-
-          make ARCH=arm64 LLVM=1 O=out -j"$(nproc)" \
-            Image.gz $ZBOOT qcom/sm8150-xiaomi-raphael.dtb modules
-
-          KVER="$(make ARCH=arm64 LLVM=1 O=out -s kernelrelease)"
-          MOD_DIR="$PWD/out/modules_staging"
+          export KVER="$(make ARCH=arm64 LLVM=1 O=out -s kernelrelease)"
+          export MOD_DIR="$PWD/out/modules_staging"
           make ARCH=arm64 LLVM=1 O=out \
             INSTALL_MOD_PATH="$MOD_DIR" INSTALL_MOD_STRIP=1 modules_install
           rm -f "$MOD_DIR/lib/modules/${KVER}/build" \
                 "$MOD_DIR/lib/modules/${KVER}/source"
           tar -C "$MOD_DIR" -cJf out/raphael-modules.tar.xz lib/modules
 
-          # Verify compiled .ko modules & DTB nodes in Job Summary
-          MOD_HITS="$(tar -tJf out/raphael-modules.tar.xz | grep -E 'drv8846|ak09970|nxp-nci' || true)"
-          DTB_HITS="$(dtc -I dtb -O dts out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb 2>/dev/null \
-            | grep -n -A 10 -E 'popup-motor|nfc@28|magnetometer@c' || true)"
+          # Verify compiled .ko modules (or modules.builtin if =y) & DTB nodes
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+          from pathlib import Path
 
-          {
-            echo ""
-            echo "### 5. Verified Modules in \`raphael-modules.tar.xz\`"
-            echo '```text'
-            echo "${MOD_HITS:-NONE}"
-            echo '```'
-            echo ""
-            echo "### 6. Decompiled Nodes in \`sm8150-xiaomi-raphael.dtb\`"
-            echo '```dts'
-            echo "${DTB_HITS:-NONE}"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          cfg = Path("out/.config").read_text()
+          kver = os.environ["KVER"]
+          mod_dir = Path(os.environ["MOD_DIR"]) / "lib/modules" / kver
+          builtin_file = mod_dir / "modules.builtin"
+          builtin_txt = builtin_file.read_text() if builtin_file.exists() else ""
 
-          for pat in 'xiaomi-drv8846\.ko' 'ak09970\.ko' 'nxp.*i2c.*\.ko'; do
-            if ! echo "$MOD_HITS" | grep -qE "$pat"; then
-              echo "ERROR: Missing compiled module matching ${pat}!" >&2
-              exit 1
-            fi
-          done
+          tar_list = subprocess.check_output(
+              ["tar", "-tJf", "out/raphael-modules.tar.xz"], text=True
+          )
+          mod_hits = [
+              ln for ln in tar_list.splitlines()
+              if re.search(r"drv8846|ak09970|nxp[-_]nci", ln)
+          ]
+          builtin_hits = [
+              ln for ln in builtin_txt.splitlines()
+              if re.search(r"drv8846|ak09970|nxp[-_]nci", ln)
+          ]
+
+          dtb_out = subprocess.check_output(
+              ["dtc", "-I", "dtb", "-O", "dts", "out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb"],
+              text=True,
+              stderr=subprocess.DEVNULL,
+          )
+          dtb_lines = dtb_out.splitlines()
+          dtb_snippets = []
+          for i, ln in enumerate(dtb_lines):
+              if re.search(r"popup-motor|nfc@28|magnetometer@c", ln):
+                  dtb_snippets.extend(f"{j+1}: {dtb_lines[j]}" for j in range(i, min(len(dtb_lines), i + 11)))
+
+          summary = [
+              "",
+              "### 6. Verified Modules & Built-ins",
+              "```text",
+              "Modules (.ko):",
+              *(mod_hits or ["NONE"]),
+              "Built-in (modules.builtin):",
+              *(builtin_hits or ["NONE"]),
+              "```",
+              "",
+              "### 7. Decompiled Nodes in `sm8150-xiaomi-raphael.dtb`",
+              "```dts",
+              *(dtb_snippets or ["NONE"]),
+              "```",
+          ]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("\n".join(summary) + "\n")
+
+          missing = []
+          for sym, pat in [
+              ("CONFIG_XIAOMI_DRV8846_MOTOR", r"xiaomi-drv8846\.ko"),
+              ("CONFIG_AK09970", r"ak09970\.ko"),
+              ("CONFIG_NFC_NXP_NCI_I2C", r"nxp[-_]nci[-_]i2c\.ko"),
+          ]:
+              m = re.search(rf"^{sym}=([ym])$", cfg, re.MULTILINE)
+              mode = m.group(1) if m else "n"
+              haystack = tar_list if mode == "m" else builtin_txt
+              if not re.search(pat, haystack):
+                  missing.append(f"{sym}={mode} (pattern {pat})")
+
+          if missing:
+              print(f"ERROR: Missing expected outputs: {missing}", file=sys.stderr)
+              sys.exit(1)
+          PY
 
           # Package .deb if GengWei1997/kernel-deb template exists
-          if [ -d /tmp/kernel-deb/linux-xiaomi-raphael/DEBIAN ]; then
+          if [ -d /tmp/kernel-deb/linux-xiaomi-raphael/DEBIAN ] && \
+             [ -f /tmp/kernel-deb/linux-xiaomi-raphael/DEBIAN/control ]; then
             PKG="/tmp/kernel-deb/linux-xiaomi-raphael"
             rm -rf "$PKG/lib" "$PKG/boot"
             mkdir -p "$PKG/boot/dtbs/qcom"
