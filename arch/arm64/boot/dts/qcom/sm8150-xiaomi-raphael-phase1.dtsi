@@ -84,8 +84,9 @@
 		compatible = "akm,ak09970";
 		reg = <0x0c>;
 
-		interrupts-extended = <&tlmm 11 IRQ_TYPE_EDGE_FALLING>;
-		reset-gpios = <&tlmm 27 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&__PM8150L_L8_LABEL__>;
+		interrupts-extended = <&tlmm 27 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&tlmm 11 GPIO_ACTIVE_LOW>;
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&ak09970_tlmm_default>;
@@ -98,7 +99,7 @@
 			pins = "gpio47";
 			function = "gpio";
 			drive-strength = <2>;
-			bias-pull-down;
+			bias-pull-up;
 		};
 
 		ctrl-pins {
@@ -121,14 +122,14 @@
 
 	ak09970_tlmm_default: ak09970-tlmm-default-state {
 		irq-pins {
-			pins = "gpio11";
+			pins = "gpio27";
 			function = "gpio";
 			drive-strength = <2>;
 			bias-pull-up;
 		};
 
 		rst-pins {
-			pins = "gpio27";
+			pins = "gpio11";
 			function = "gpio";
 			drive-strength = <2>;
 			bias-disable;
