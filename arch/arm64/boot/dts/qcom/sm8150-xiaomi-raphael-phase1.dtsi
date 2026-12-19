@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 /*
- * Phase 1 peripherals for Xiaomi Mi 9T Pro / Redmi K20 Pro (raphael):
+ * Verified Phase 1 peripherals for Xiaomi Mi 9T Pro / Redmi K20 Pro (raphael):
  *  - NXP NCI NFC on &i2c19 (0xc88000, reg 0x28)
- *  - TI DRV8846 PWM pop-up stepper motor on PM8150L GPIO10 / &pm8150l_lpg
+ *  - TI DRV8846 PWM pop-up stepper motor on PM8150L GPIO10 / &pm8150l_lpg ch 3
  *  - AKM AK09970 3D Hall sensor on &i2c4 (0x890000, reg 0x0c)
  */
 
@@ -13,17 +13,22 @@
 / {
 	popup-motor {
 		compatible = "xiaomi,raphael-drv8846";
-		pwms = <&pm8150l_lpg 3 62500>;
+		pwms = <&pm8150l_lpg 3 52083>;
 
+		pwren-gpios = <&tlmm 130 GPIO_ACTIVE_HIGH>;
 		sleep-gpios = <&tlmm 35 GPIO_ACTIVE_HIGH>;
 		dir-gpios = <&tlmm 9 GPIO_ACTIVE_HIGH>;
 		mode0-gpios = <&tlmm 21 GPIO_ACTIVE_HIGH>;
 		mode1-gpios = <&tlmm 33 GPIO_ACTIVE_HIGH>;
-		
 
-		xiaomi,period-ns = <62500>;
-		xiaomi,up-duration-ms = <770>;
-		xiaomi,down-duration-ms = <990>;
+		xiaomi,rampup-period-ns = <625000>;
+		xiaomi,rampup-duration-ms = <50>;
+		xiaomi,high-period-ns = <52083>;
+		xiaomi,up-duration-ms = <720>;
+		xiaomi,down-duration-ms = <720>;
+		xiaomi,rampdown-period-ns = <625000>;
+		xiaomi,rampdown-duration-ms = <50>;
+		xiaomi,step-mode = <2>;
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&popup_motor_pwm_default &popup_motor_tlmm_default>;
@@ -39,8 +44,9 @@
 		pins = "gpio10";
 		function = PMIC_GPIO_FUNC_FUNC1;
 		output-low;
-		power-source = <0>;
+		power-source = <1>;
 		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+		drive-push-pull;
 		bias-disable;
 	};
 };
@@ -78,8 +84,8 @@
 		compatible = "akm,ak09970";
 		reg = <0x0c>;
 
-		interrupts-extended = <&tlmm 27 IRQ_TYPE_EDGE_FALLING>;
-		reset-gpios = <&tlmm 11 GPIO_ACTIVE_LOW>;
+		interrupts-extended = <&tlmm 11 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&tlmm 27 GPIO_ACTIVE_LOW>;
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&ak09970_tlmm_default>;
@@ -105,7 +111,7 @@
 
 	popup_motor_tlmm_default: popup-motor-tlmm-default-state {
 		ctrl-pins {
-			pins = "gpio35", "gpio9",
+			pins = "gpio130", "gpio35", "gpio9",
 			       "gpio21", "gpio33";
 			function = "gpio";
 			drive-strength = <2>;
@@ -115,11 +121,17 @@
 
 	ak09970_tlmm_default: ak09970-tlmm-default-state {
 		irq-pins {
-			pins = "gpio27";
+			pins = "gpio11";
 			function = "gpio";
 			drive-strength = <2>;
 			bias-pull-up;
 		};
-		rst-pins { pins = "gpio11"; function = "gpio"; drive-strength = <2>; bias-disable; };
+
+		rst-pins {
+			pins = "gpio27";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
 	};
 };
