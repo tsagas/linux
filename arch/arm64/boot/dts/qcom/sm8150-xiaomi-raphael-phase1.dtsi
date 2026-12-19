@@ -84,7 +84,7 @@
 		compatible = "akm,ak09970";
 		reg = <0x0c>;
 
-		vdd-supply = <&__PM8150L_L8_LABEL__>;
+		vdd-supply = <&vreg_l8c_1p8>;
 		interrupts-extended = <&tlmm 27 IRQ_TYPE_EDGE_FALLING>;
 		reset-gpios = <&tlmm 11 GPIO_ACTIVE_LOW>;
 
