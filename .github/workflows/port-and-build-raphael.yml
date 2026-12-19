@@ -43,7 +43,7 @@ jobs:
           from pathlib import Path
 
           summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
-          pins = [9, 11, 21, 27, 33, 35, 41, 47, 48]
+          pins = [9, 11, 21, 27, 33, 35, 41, 47, 48, 113, 130]
 
           # 1. Check TLMM collisions inside existing 7.3 xiaomi sm8150 DTS/DTSI
           qcom_dts = Path("arch/arm64/boot/dts/qcom")
@@ -101,12 +101,12 @@ jobs:
           out.append(lpg_info + "\n")
 
           for title, pat in [
-              ("NFC (`nq-nci`)", r"qcom,nq-nci|nq-nci"),
-              ("Pop-up Motor (`drv8846`)", r"ti,drv8846|drv8846|motor,gpio-sleep|motor,gpio-dir"),
-              ("3D Hall (`akm09970`)", r"akm,akm09970|akm09970"),
-              ("PM8150L GPIO10 / PWM", r"pm8150l.*gpio10|pwm_out_gpio10|0xbc00"),
+              ("Raphael Overlay NFC / I2C (`0x28` / `nfc`)", r"nq@|nfc|0x28|c88000"),
+              ("Raphael Overlay 3D Hall Node (`akm09970@c`)", r"akm09970@|890000"),
+              ("Raphael Motor Pinctrl (`motor_gpio_default`)", r"motor_gpio_default"),
           ]:
-              hits = find_cnb(pat)
+              hits = [h for h in find_cnb(pat) if h[0] <= 1] or find_cnb(pat)
+
               out.append(f"\n### 3. `cnb` Source Check: {title}\n")
               if not hits:
                   out.append("No matches found.\n")
